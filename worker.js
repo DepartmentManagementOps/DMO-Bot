@@ -102,6 +102,58 @@ const CONFIG = {
   TIME_ZONE: "Europe/London",
   COLOURS: { draft: 0x5865F2, pending: 0xF0B232, approved: 0x23A55A, denied: 0xDA373C, info: 0x5865F2 }
 };
+// Settings ▸ Bot on the HQ site: these CONFIG values can be changed there (channels, pings, switches). The bot
+// reads them every few minutes (bridge action botConfig) and puts back its own default for anything not set there.
+// It also reports its defaults, and every hour the server's channels and roles, so the page can show names.
+const SITE_SETTINGS = ["APPROVAL_CHANNEL_ID", "EVENT_LOG_CHANNEL_ID", "REQUEST_CHANNELS.roster", "REQUEST_CHANNELS.award", "REQUEST_CHANNELS.loa",
+  "MARKET_LOG_CHANNEL_ID", "MARKET_TICKET_CHANNEL_ID", "EVENT_BOOKINGS_CHANNEL_ID", "EVENTS_CHANNEL_ID", "ANNOUNCE_CHANNEL_ID", "DIGEST_CHANNEL_ID",
+  "SELFTEST_CHANNEL_ID", "AUTOLINK_LOG_CHANNEL_ID", "APPROVER_ROLE_ID", "DMO_ROLE_ID", "AWARD_PING_ROLE_ID", "CPM_ROLE_ID", "EVENT_PING_ROLE_ID",
+  "ROLE_HOLD_ROLE_ID", "PING_IN_APPROVAL_LOG", "PING_IN_EVENT_LOG", "ROLE_AUTO_SYNC", "AUTO_LINK", "APPROVAL_REMINDER_HOURS", "ROLE_CHANGES_PER_RUN"];
+const cfgGet = k => k.split(".").reduce((o, p) => (o == null ? undefined : o[p]), CONFIG);
+const cfgSet = (k, v) => { const ps = k.split("."), last = ps.pop(); const o = ps.reduce((x, p) => (x[p] = x[p] || {}), CONFIG); o[last] = v; };
+const CONFIG_DEFAULTS = Object.fromEntries(SITE_SETTINGS.map(k => [k, cfgGet(k)]));
+let CFG_AT = 0, CFG_LOADING = null;
+function applySiteSettings(o) {
+  o = o && typeof o === "object" ? o : {};
+  SITE_SETTINGS.forEach(k => {
+    const v = Object.prototype.hasOwnProperty.call(o, k) ? o[k] : CONFIG_DEFAULTS[k];
+    const def = CONFIG_DEFAULTS[k];
+    // Only values of the same kind as the default (a channel or role ID, true/false, a number).
+    if (typeof def === "boolean" ? typeof v === "boolean" : typeof def === "number" ? typeof v === "number" && isFinite(v) : typeof v === "string" && /^(\d{15,25})?$/.test(v)) cfgSet(k, v);
+  });
+}
+/** Reads the settings from the HQ (and reports defaults; directory: also the server's channels and roles).
+ *  Keeps a copy in KV, so a fresh copy of the bot starts with them without asking the site. */
+async function loadSiteSettings(env, directory) {
+  if (!env.SHEETS_URL || !env.SHEETS_SECRET) return "";
+  const body = { action: "botConfig", defaults: CONFIG_DEFAULTS };
+  if (directory && CONFIG.GUILD_ID && env.BOT_TOKEN) {
+    const [chs, roles] = await Promise.all([discord(env, "GET", `/guilds/${CONFIG.GUILD_ID}/channels`), discord(env, "GET", `/guilds/${CONFIG.GUILD_ID}/roles`)]).catch(() => [null, null]);
+    if (Array.isArray(chs) && Array.isArray(roles)) {
+      const cat = {}; chs.filter(c => c.type === 4).forEach(c => { cat[c.id] = c.name; });
+      body.directory = { channels: chs.filter(c => c.type !== 4).map(c => ({ id: c.id, name: c.name, type: c.type, parent: cat[c.parent_id] || "" })),
+        roles: roles.filter(r => !r.managed).map(r => ({ id: r.id, name: r.name, position: r.position })) };
+    }
+  }
+  const r = await bridge(env, body);
+  if (!r || !r.ok) throw new Error((r && r.error) || "no answer");
+  applySiteSettings(r.overrides);
+  CFG_AT = Date.now();
+  await kvPut(env, "cfg:overrides", { at: CFG_AT, o: r.overrides || {} });
+  return Object.keys(r.overrides || {}).length + " set on the HQ" + (body.directory ? ", channels and roles reported" : "");
+}
+/** Before handling a request: the stored copy (KV), then a refresh from the HQ in the background when it's more
+ *  than 5 minutes old. Never waits on the site (a request from the site to the bot must not call back into it). */
+async function ensureSiteSettings(env, ctx) {
+  if (!CFG_AT) {
+    const kept = await kvGet(env, "cfg:overrides", null).catch(() => null);
+    if (kept && kept.o) { applySiteSettings(kept.o); CFG_AT = Number(kept.at) || 1; }
+  }
+  if (CFG_AT && Date.now() - CFG_AT < 5 * 60000) return;
+  if (!CFG_LOADING) CFG_LOADING = loadSiteSettings(env).catch(e => { console.warn("Bot settings not read: " + (e && e.message || e)); }).finally(() => { CFG_LOADING = null; });
+  if (ctx && ctx.waitUntil) ctx.waitUntil(CFG_LOADING);
+}
+
 // Secrets (Worker > Settings > Variables and Secrets, type "Secret"):
 //   BOT_TOKEN, REGISTER_KEY, SHEETS_URL (the HQ site's /api/bot), SHEETS_SECRET (= the roster's APPROVAL_SECRET)
 // Optional: HQ_URL (instead of CONFIG.HQ_URL).
@@ -117,6 +169,7 @@ const NO_PINGS = { parse: [] };
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    await ensureSiteSettings(env, ctx);   // Settings ▸ Bot on the HQ
 
     if (request.method === "GET" && url.pathname === "/register") {
       if (!env.REGISTER_KEY || url.searchParams.get("key") !== env.REGISTER_KEY) return new Response("Wrong key", { status: 403 });
@@ -3342,6 +3395,14 @@ async function runCron(env, now) {
     try { const r = await fn(); if (r) log.push(name + ": " + r); }
     catch (e) { log.push(name + " failed: " + e.message); console.error(name, e && e.stack || e); }
   };
+  // Settings ▸ Bot: fresh every run; the server's channels and roles reported once an hour.
+  await step("settings", async () => {
+    const last = Number(await kvGet(env, "cfg:dirAt", 0)) || 0;
+    const dir = Date.now() - last > 3600000;
+    const r = await loadSiteSettings(env, dir);
+    if (dir) await kvPut(env, "cfg:dirAt", Date.now());
+    return "";
+  });
   await step("events", () => cronEvents(env, now));
   await step("home", () => cronHome(env, now));
   await step("approvals", () => cronApprovalReminders(env, now));
