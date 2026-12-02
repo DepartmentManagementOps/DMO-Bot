@@ -229,11 +229,11 @@ export default {
       const body = await request.json().catch(() => ({}));
       if (!env.SHEETS_SECRET || body.secret !== env.SHEETS_SECRET) return new Response("Not allowed", { status: 403 });
       if (body.type === "selftest") return json({ ok: true, pong: String(body.nonce || "") });   // the site's self-test ping
+      if (body.type === "dm") return json(Object.assign({ ok: true }, await syncDm(env, body)));   // [DMO change] answered with whether it was delivered
       // Answered straight away: the roster only waits 5 seconds, and editing the message, giving roles
       // and sending the DM can take longer — the work carries on after the answer (waitUntil).
       const work = (async () => {
         if (body.type === "score") await syncScore(env, body);
-        else if (body.type === "dm") await syncDm(env, body);   // [DMO change] a punishment from the website: DM them
         else if (/^(award|roster|loa|market)-/.test(String(body.id || ""))) await syncRequest(env, body);
         else await syncFromRoster(env, body);
       })().catch(e => console.error("sync " + (body.id || "") + ": " + (e && e.stack || e)));
@@ -4576,12 +4576,23 @@ async function discord(env, method, path, body) {
 
 // [DMO change] The website asks for a DM to someone it punished: { userId, embed: { title, description, color, footer } }.
 // Their Discord ID comes from the site (linked, or typed in), so it reaches people who have left the server where Discord allows.
+// Returns { dm: "delivered" } or { dm: "failed", why } so the site can record it on the case and its post.
 async function syncDm(env, b) {
   const id = String(b.userId || "").replace(/\D/g, "");
-  if (!/^\d{17,20}$/.test(id) || !b.embed) return;
+  if (!/^\d{17,20}$/.test(id) || !b.embed) return { dm: "failed", why: "no valid Discord ID" };
   const e = b.embed;
-  await dm(env, id, { embeds: [{ author: { name: CONFIG.NAME }, title: String(e.title || "").slice(0, 200), description: String(e.description || "").slice(0, 4000),
-    color: Number(e.color) || CONFIG.COLOURS.denied, footer: e.footer ? { text: String(e.footer).slice(0, 200) } : undefined, timestamp: new Date().toISOString() }] });
+  try {
+    const ch = await discord(env, "POST", "/users/@me/channels", { recipient_id: id });
+    await discord(env, "POST", `/channels/${ch.id}/messages`, { allowed_mentions: NO_PINGS, embeds: [{ author: { name: CONFIG.NAME }, title: String(e.title || "").slice(0, 200),
+      description: String(e.description || "").slice(0, 4000), color: Number(e.color) || CONFIG.COLOURS.denied,
+      footer: e.footer ? { text: String(e.footer).slice(0, 200) } : undefined, timestamp: new Date().toISOString() }] });
+    return { dm: "delivered" };
+  } catch (x) {
+    const t = String(x && x.message || x);
+    const why = /50007/.test(t) ? "their DMs are closed, or they're not in a server with the bot"
+      : /10013|Unknown User/i.test(t) ? "no Discord user with that ID" : /\b429\b/.test(t) ? "Discord rate limit" : "Discord error (" + t.slice(0, 80) + ")";
+    return { dm: "failed", why };
+  }
 }
 
 async function dm(env, userId, message) {
