@@ -233,6 +233,7 @@ export default {
       // and sending the DM can take longer — the work carries on after the answer (waitUntil).
       const work = (async () => {
         if (body.type === "score") await syncScore(env, body);
+        else if (body.type === "dm") await syncDm(env, body);   // [DMO change] a punishment from the website: DM them
         else if (/^(award|roster|loa|market)-/.test(String(body.id || ""))) await syncRequest(env, body);
         else await syncFromRoster(env, body);
       })().catch(e => console.error("sync " + (body.id || "") + ": " + (e && e.stack || e)));
@@ -4571,6 +4572,16 @@ async function discord(env, method, path, body) {
   });
   if (!res.ok) throw new Error(`Discord ${res.status}: ${(await res.text()).slice(0, 300)}`);
   return res.status === 204 ? null : res.json();
+}
+
+// [DMO change] The website asks for a DM to someone it punished: { userId, embed: { title, description, color, footer } }.
+// Their Discord ID comes from the site (linked, or typed in), so it reaches people who have left the server where Discord allows.
+async function syncDm(env, b) {
+  const id = String(b.userId || "").replace(/\D/g, "");
+  if (!/^\d{17,20}$/.test(id) || !b.embed) return;
+  const e = b.embed;
+  await dm(env, id, { embeds: [{ author: { name: CONFIG.NAME }, title: String(e.title || "").slice(0, 200), description: String(e.description || "").slice(0, 4000),
+    color: Number(e.color) || CONFIG.COLOURS.denied, footer: e.footer ? { text: String(e.footer).slice(0, 200) } : undefined, timestamp: new Date().toISOString() }] });
 }
 
 async function dm(env, userId, message) {
