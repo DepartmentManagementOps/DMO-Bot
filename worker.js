@@ -3412,6 +3412,7 @@ async function runCron(env, now) {
   if (CONFIG.ROLE_AUTO_SYNC !== false) await step("roles", () => cronRoleChanges(env, now));
   if (CONFIG.ROLE_AUTO_SYNC !== false) await step("request roles", () => cronRequestRoles(env, now));
   await step("market perks", () => cronPerks(env, now));
+  await step("market perks (roster)", () => cronSitePerks(env, now));
   await step("auto-link", () => cronAutoLink(env, now));
   await step("self-test", () => cronSelfTest(env, now));
   return log;
@@ -4795,6 +4796,46 @@ async function cronPerks(env, now) {
   }
   if (done.length) { await kvPut(env, "state:perks", keep); return "removed " + done.length + " ended perk role(s)"; }
   return "";
+}
+/** Every 15 minutes: perks the 5-minute list above never saw (approved requests, purchases added on the website, bought
+ *  before instant perks): the roster's purchases that ended in the last 60 days. The role comes off each linked Discord
+ *  account once per purchase, unless the same person has the same perk still running (or bought for good). */
+async function cronSitePerks(env, now) {
+  if (!CONFIG.GUILD_ID || !env.BOT_KV || !linked(env) || !(CONFIG.MARKET_AUTO_ROLES || []).length) return "";
+  if (now - (Number(await kvGet(env, "state:perksSiteAt", 0)) || 0) < 15 * 60000) return "";
+  await kvPut(env, "state:perksSiteAt", now);
+  const r = await bridge(env, { action: "perksEnded" });
+  if (!r.ok) throw new Error(r.error || "roster unreachable");
+  const perkOf = item => (CONFIG.MARKET_AUTO_ROLES || []).find(e => perkHas(e, item));
+  const keyOf = e => perkKey(perkNames(e)[0]);
+  const held = new Set();
+  (r.still || []).forEach(x => { const e = perkOf(x.item); if (!e) return;
+    if (x.emp) held.add("e:" + x.emp + ":" + keyOf(e)); if (x.username) held.add("u:" + x.username + ":" + keyOf(e)); });
+  const doneList = await kvGet(env, "state:perksSiteDone", []) || [];
+  const done = new Set(doneList.map(String));
+  const todo = (r.ended || []).filter(x => !done.has(String(x.id)) && perkOf(x.item));
+  if (!todo.length) return "";
+  const roles = await discord(env, "GET", `/guilds/${CONFIG.GUILD_ID}/roles`);
+  let removed = 0, calls = 0; const noLink = [];
+  for (const x of todo) {
+    if (calls >= 10) break;                                              // the rest next time
+    const e = perkOf(x.item), k = keyOf(e);
+    if ((x.emp && held.has("e:" + x.emp + ":" + k)) || (x.username && held.has("u:" + String(x.username).toLowerCase() + ":" + k))) { done.add(String(x.id)); continue; }
+    const role = roles.find(ro => perkHas(e, ro.name));
+    if (!role) continue;
+    if (!(x.discordIds || []).length) { noLink.push(x.username || x.emp); continue; }   // tried again once they link
+    let all = true;
+    for (const uid of x.discordIds) {
+      calls++;
+      const res = await fetch(API + `/guilds/${CONFIG.GUILD_ID}/members/${uid}/roles/${role.id}`, { method: "DELETE",
+        headers: { Authorization: "Bot " + env.BOT_TOKEN, "X-Audit-Log-Reason": encodeURIComponent(`Market perk ended: ${x.item}`) } }).catch(() => null);
+      if (!(res && (res.ok || res.status === 404))) all = false;
+    }
+    if (all) { done.add(String(x.id)); removed++; }
+  }
+  await kvPut(env, "state:perksSiteDone", [...done].slice(-1000));
+  return [removed ? "removed " + removed + " ended perk role(s) from roster purchases" : "",
+    noLink.length ? "not linked, left alone: " + [...new Set(noLink)].join(", ") : ""].filter(Boolean).join("; ");
 }
 
 async function marketComponent(env, i) {
