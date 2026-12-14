@@ -230,6 +230,7 @@ export default {
       if (!env.SHEETS_SECRET || body.secret !== env.SHEETS_SECRET) return new Response("Not allowed", { status: 403 });
       if (body.type === "selftest") return json({ ok: true, pong: String(body.nonce || "") });   // the site's self-test ping
       if (body.type === "dm") return json(Object.assign({ ok: true }, await syncDm(env, body)));   // [DMO change] answered with whether it was delivered
+      if (body.type === "roles") return json(Object.assign({ ok: true }, await syncRoles(env, body)));   // [DMO change] applications: roles given or taken on acceptance
       // Answered straight away: the roster only waits 5 seconds, and editing the message, giving roles
       // and sending the DM can take longer — the work carries on after the answer (waitUntil).
       const work = (async () => {
@@ -4594,6 +4595,29 @@ async function syncDm(env, b) {
       : /10013|Unknown User/i.test(t) ? "no Discord user with that ID" : /\b429\b/.test(t) ? "Discord rate limit" : "Discord error (" + t.slice(0, 80) + ")";
     return { dm: "failed", why };
   }
+}
+
+// [DMO change] The website's Applications give or take roles when someone is accepted: { userId, add: [ids], remove: [ids], reason }.
+// Answered with { roles: { added, removed, failed: [{ id, why }] } } so the site can show what happened on the application.
+async function syncRoles(env, b) {
+  const id = String(b.userId || "").replace(/\D/g, "");
+  const ids = v => [...new Set((Array.isArray(v) ? v : []).map(x => String(x).replace(/\D/g, "")).filter(x => /^\d{15,25}$/.test(x)))].slice(0, 20);
+  const out = { added: [], removed: [], failed: [] };
+  if (!/^\d{17,20}$/.test(id) || !CONFIG.GUILD_ID) return { roles: Object.assign(out, { failed: [{ id: "", why: !CONFIG.GUILD_ID ? "GUILD_ID isn't set" : "no valid Discord ID" }] }) };
+  const reason = encodeURIComponent(String(b.reason || "Application accepted").slice(0, 400));
+  const go = async (method, role, list) => {
+    try {
+      const res = await fetch(`${API}/guilds/${CONFIG.GUILD_ID}/members/${id}/roles/${role}`, { method, headers: { "Authorization": "Bot " + env.BOT_TOKEN, "X-Audit-Log-Reason": reason } });
+      if (!res.ok) throw new Error(`Discord ${res.status}: ${(await res.text()).slice(0, 200)}`);
+      list.push(role);
+    } catch (x) {
+      const t = String(x && x.message || x);
+      out.failed.push({ id: role, why: /10007|Unknown Member/i.test(t) ? "they're not in the server" : /50013|Missing Permissions/i.test(t) ? "the bot's role is below this role" : /10011|Unknown Role/i.test(t) ? "that role no longer exists" : t.slice(0, 80) });
+    }
+  };
+  for (const r of ids(b.add)) await go("PUT", r, out.added);
+  for (const r of ids(b.remove)) await go("DELETE", r, out.removed);
+  return { roles: out };
 }
 
 async function dm(env, userId, message) {
