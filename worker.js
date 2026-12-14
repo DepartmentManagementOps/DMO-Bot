@@ -83,6 +83,7 @@ const CONFIG = {
   EVENT_PING_ROLE_ID: "",       // role pinged on event announcements/reminders ("" = no ping)
   ANNOUNCE_CHANNEL_ID: "",      // promotion posts + the HQ announcement mirror
   DIGEST_CHANNEL_ID: "",        // Monday digest ("" = ANNOUNCE_CHANNEL_ID)
+  QUOTA_CHANNEL_ID: "1488292518138482798",   // [DMO change] Monday quota report: who missed quota, pinged ("" = off)
   APPROVAL_REMINDER_HOURS: 12,  // ping reviewers about anything waiting longer than this
   ROLE_CHANGES_PER_RUN: 20,     // role sync spreads big changes over several 5-minute runs
   // Discord roles the bot keeps in step with the roster (only these are ever touched; nobody is kicked).
@@ -106,7 +107,7 @@ const CONFIG = {
 // reads them every few minutes (bridge action botConfig) and puts back its own default for anything not set there.
 // It also reports its defaults, and every hour the server's channels and roles, so the page can show names.
 const SITE_SETTINGS = ["APPROVAL_CHANNEL_ID", "EVENT_LOG_CHANNEL_ID", "REQUEST_CHANNELS.roster", "REQUEST_CHANNELS.award", "REQUEST_CHANNELS.loa",
-  "MARKET_LOG_CHANNEL_ID", "MARKET_TICKET_CHANNEL_ID", "EVENT_BOOKINGS_CHANNEL_ID", "EVENTS_CHANNEL_ID", "ANNOUNCE_CHANNEL_ID", "DIGEST_CHANNEL_ID",
+  "MARKET_LOG_CHANNEL_ID", "MARKET_TICKET_CHANNEL_ID", "EVENT_BOOKINGS_CHANNEL_ID", "EVENTS_CHANNEL_ID", "ANNOUNCE_CHANNEL_ID", "DIGEST_CHANNEL_ID", "QUOTA_CHANNEL_ID",
   "SELFTEST_CHANNEL_ID", "AUTOLINK_LOG_CHANNEL_ID", "APPROVER_ROLE_ID", "DMO_ROLE_ID", "AWARD_PING_ROLE_ID", "CPM_ROLE_ID", "EVENT_PING_ROLE_ID",
   "ROLE_HOLD_ROLE_ID", "PING_IN_APPROVAL_LOG", "PING_IN_EVENT_LOG", "ROLE_AUTO_SYNC", "AUTO_LINK", "APPROVAL_REMINDER_HOURS", "ROLE_CHANGES_PER_RUN"];
 const cfgGet = k => k.split(".").reduce((o, p) => (o == null ? undefined : o[p]), CONFIG);
@@ -3414,6 +3415,7 @@ async function runCron(env, now) {
   if (CONFIG.ROLE_AUTO_SYNC !== false) await step("request roles", () => cronRequestRoles(env, now));
   await step("market perks", () => cronPerks(env, now));
   await step("market perks (roster)", () => cronSitePerks(env, now));
+  await step("quota report", () => cronQuotaReport(env, now));
   await step("auto-link", () => cronAutoLink(env, now));
   await step("self-test", () => cronSelfTest(env, now));
   return log;
@@ -3683,6 +3685,48 @@ function digestEmbed(home, promos, now) {
   if (next) { const ev = hqEvents([next])[0]; if (ev) fields.push({ name: "Next event", value: `**${ev.title}**, <t:${ts(ev.start)}:F>`, inline: false }); }
   return { author: { name: CONFIG.NAME }, color: CONFIG.COLOURS.info, title: "Last week in the department",
     description: lines.join("\n") || "Summary of last week.", fields: fields, footer: { text: "Week ending " + new Date(now - 86400000).toISOString().slice(0, 10) } };
+}
+/* [DMO change] Monday quota report. Once the HQ has run its weekly quota check (Monday 06:00 UTC; the site is nudged
+ * until it has), one announcement in QUOTA_CHANNEL_ID for the week that just closed: the totals, who missed quota
+ * (pinged when their Discord is linked), and who is still waiting on events in Approvals (named, not pinged).
+ * Posted once per week (KV state:quotaReport). */
+async function cronQuotaReport(env, now) {
+  if (!CONFIG.QUOTA_CHANNEL_ID || !linked(env) || !env.BOT_KV) return "";
+  const mon = new Date(now); mon.setUTCHours(6, 0, 0, 0); mon.setUTCDate(mon.getUTCDate() - ((mon.getUTCDay() + 6) % 7));
+  if (mon.getTime() > now) mon.setUTCDate(mon.getUTCDate() - 7);
+  const closed = new Date(mon.getTime() - 7 * 86400000).toISOString().slice(0, 10);
+  const st = await kvGet(env, "state:quotaReport", {}) || {};
+  if (st.week === closed) return "";
+  // Only on the Monday (within 12 hours of the reset): a late start never posts an old week's pings.
+  if (now - mon.getTime() > 12 * 3600000) { await kvPut(env, "state:quotaReport", { week: closed, skipped: true }); return "quota report: past Monday's window, skipped"; }
+  const r = await bridge(env, { action: "quotaReport" });
+  if (!r.ok) throw new Error(r.error || "roster unreachable");
+  if (!r.ready) return "quota report: waiting for the roster's weekly check";
+  if (r.week !== closed) return "";
+  if (r.off) { await kvPut(env, "state:quotaReport", { week: closed, off: true }); return "quota report: quota is off"; }
+  const day = iso => new Date(iso + "T12:00:00Z").toLocaleDateString("en-GB", { day: "numeric", month: "long", timeZone: "UTC" });
+  const who = p => (p.discordIds && p.discordIds.length ? "<@" + p.discordIds[0] + "> " : "") + "**" + p.name + "**" + (p.rank ? " · " + p.rank : "");
+  const list = (arr, max = 40) => arr.slice(0, max).map(p => "• " + who(p)).join("\n") + (arr.length > max ? "\n…and " + (arr.length - max) + " more (see the roster)." : "");
+  const missed = r.missed || [], waiting = r.waiting || [];
+  const fields = [
+    { name: "Met quota", value: String(r.met), inline: true },
+    { name: "Exempt / LOA", value: String(r.exempt), inline: true },
+    { name: "Missed quota", value: String(missed.length), inline: true }
+  ];
+  if (missed.length) fields.push({ name: "Did not meet quota", value: list(missed).slice(0, 1024), inline: false });
+  if (waiting.length) fields.push({ name: "Awaiting event approval", value: (list(waiting) + "\nTheir quota will be settled once these events are reviewed.").slice(0, 1024), inline: false });
+  const embed = { author: { name: CONFIG.NAME }, color: missed.length ? CONFIG.COLOURS.pending : CONFIG.COLOURS.approved,
+    title: "Weekly Quota Report",
+    description: "The quota week of **" + day(r.week) + " – " + day(r.weekEnd) + "** closed on Monday at 06:00 UTC, and a new quota week has begun.\n\n" +
+      (missed.length ? "The members below did not meet their quota requirement. Each case has been referred to CPM for review and may result in a quota strike. If you believe this is a mistake, or you were on leave, please contact a CPM officer." 
+        : "Every member met their quota requirement this week. Thank you all for your hard work."),
+    fields, footer: { text: "R&A Department Management · Quota resets every Monday at 06:00 UTC" }, timestamp: new Date(now).toISOString() };
+  // Pings only work in the message text, not inside the embed: one line of mentions for everyone who missed.
+  const ids = [...new Set(missed.flatMap(p => (p.discordIds || []).slice(0, 1)))].slice(0, 90);
+  const content = ids.length ? "**Quota notice:** " + ids.map(id => "<@" + id + ">").join(" ") : "";
+  await discord(env, "POST", `/channels/${CONFIG.QUOTA_CHANNEL_ID}/messages`, { content: content.slice(0, 2000), embeds: [embed], allowed_mentions: { parse: [], users: ids } });
+  await kvPut(env, "state:quotaReport", { week: closed, postedAt: new Date(now).toISOString(), missed: missed.length });
+  return "quota report posted (" + missed.length + " missed)";
 }
 function mondayKey(now) { const d = new Date(now); const back = (d.getUTCDay() + 6) % 7; return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - back)).toISOString().slice(0, 10); }
 async function sha(s) {
