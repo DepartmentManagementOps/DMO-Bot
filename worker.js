@@ -83,7 +83,8 @@ const CONFIG = {
   EVENT_PING_ROLE_ID: "",       // role pinged on event announcements/reminders ("" = no ping)
   ANNOUNCE_CHANNEL_ID: "",      // promotion posts + the HQ announcement mirror
   DIGEST_CHANNEL_ID: "",        // Monday digest ("" = ANNOUNCE_CHANNEL_ID)
-  QUOTA_CHANNEL_ID: "1488292518138482798",   // [DMO change] Monday quota report: who missed quota, pinged ("" = off)
+  QUOTA_CHANNEL_ID: "1488292518138482798",
+  LINKED_ROLE_ID: "1488264604659351712",     // [DMO change] given by /link and /forcelink to a Deputy Chief Engineer once linked ("" = off)   // [DMO change] Monday quota report: who missed quota, pinged ("" = off)
   APPROVAL_REMINDER_HOURS: 12,  // ping reviewers about anything waiting longer than this
   ROLE_CHANGES_PER_RUN: 20,     // role sync spreads big changes over several 5-minute runs
   // Discord roles the bot keeps in step with the roster (only these are ever touched; nobody is kicked).
@@ -107,7 +108,7 @@ const CONFIG = {
 // reads them every few minutes (bridge action botConfig) and puts back its own default for anything not set there.
 // It also reports its defaults, and every hour the server's channels and roles, so the page can show names.
 const SITE_SETTINGS = ["APPROVAL_CHANNEL_ID", "EVENT_LOG_CHANNEL_ID", "REQUEST_CHANNELS.roster", "REQUEST_CHANNELS.award", "REQUEST_CHANNELS.loa",
-  "MARKET_LOG_CHANNEL_ID", "MARKET_TICKET_CHANNEL_ID", "EVENT_BOOKINGS_CHANNEL_ID", "EVENTS_CHANNEL_ID", "ANNOUNCE_CHANNEL_ID", "DIGEST_CHANNEL_ID", "QUOTA_CHANNEL_ID",
+  "MARKET_LOG_CHANNEL_ID", "MARKET_TICKET_CHANNEL_ID", "EVENT_BOOKINGS_CHANNEL_ID", "EVENTS_CHANNEL_ID", "ANNOUNCE_CHANNEL_ID", "DIGEST_CHANNEL_ID", "QUOTA_CHANNEL_ID", "LINKED_ROLE_ID",
   "SELFTEST_CHANNEL_ID", "AUTOLINK_LOG_CHANNEL_ID", "APPROVER_ROLE_ID", "DMO_ROLE_ID", "AWARD_PING_ROLE_ID", "CPM_ROLE_ID", "EVENT_PING_ROLE_ID",
   "ROLE_HOLD_ROLE_ID", "PING_IN_APPROVAL_LOG", "PING_IN_EVENT_LOG", "ROLE_AUTO_SYNC", "AUTO_LINK", "APPROVAL_REMINDER_HOURS", "ROLE_CHANGES_PER_RUN"];
 const cfgGet = k => k.split(".").reduce((o, p) => (o == null ? undefined : o[p]), CONFIG);
@@ -2965,7 +2966,8 @@ async function linkCommand(env, i, o) {
       const nameLine = nm.changed ? `\nYour Discord name on the roster was updated: **${nm.from || "blank"}** → **${nm.to}**.`
         : nm.ok === false && !nm.notLinked ? `\n⚠️ Your Discord name on the roster couldn't be updated: ${nm.error}` : "";
       const r = CONFIG.GUILD_ID ? await syncRolesFor(env, o.member || u.id, l.emp).catch(err => ({ error: err.message })) : null;
-      return editReply(env, i, `${o.member ? `<@${o.member}> is` : "You're"} linked to **${p ? (p.r || p.d) : "#" + l.emp}** (employee #${l.emp})` +
+      const lr = await giveLinkedRole(env, o.member || u.id, p);   // [DMO change] Deputy Chief Engineer only
+      return editReply(env, i, (lr ? lr + "\n" : "") + `${o.member ? `<@${o.member}> is` : "You're"} linked to **${p ? (p.r || p.d) : "#" + l.emp}** (employee #${l.emp})` +
         (l.at ? ` since <t:${ts(toMs(l.at))}:D>` : "") + "." + nameLine + (r ? "\n\n" + roleSummary(r) : ""));
     }
     const p = roster.by[cleanLine(o.name, 60).replace(/^@/, "").toLowerCase()] || (await rosterLookup(env, cleanLine(o.name, 60))).p;
@@ -2992,11 +2994,24 @@ async function linkCommand(env, i, o) {
       const r = await syncRolesFor(env, target, p.e).catch(err => ({ error: err.message }));
       roles = "\n\n" + roleSummary(r);
     }
+    const lr = await giveLinkedRole(env, target, p);   // [DMO change] Deputy Chief Engineer only
+    if (lr) roles += "\n" + lr;
     await editReply(env, i, `${target === u.id ? "You're" : `<@${target}> is`} now linked to **${p.r || p.d}** (employee #${p.e}).` +
       (res.moved ? `\n-# This Discord account was previously linked to #${res.moved}.` : "") + roles);
   } catch (err) {
     await editReply(env, i, "Couldn't link: " + err.message).catch(() => {});
   }
+}
+
+/** [DMO change] LINKED_ROLE_ID, given by /link and /forcelink, only when their roster rank is Deputy Chief Engineer.
+ *  p: their roster entry. → "" when given (or not theirs to get, or off), else a warning line. */
+async function giveLinkedRole(env, userId, p) {
+  if (!CONFIG.LINKED_ROLE_ID || !CONFIG.GUILD_ID || !userId) return "";
+  if (!p || !/deputy[\s-]*chief\s*engineer/i.test(String(p.k || ""))) return "";
+  const res = await fetch(API + `/guilds/${CONFIG.GUILD_ID}/members/${userId}/roles/${CONFIG.LINKED_ROLE_ID}`, { method: "PUT",
+    headers: { Authorization: "Bot " + env.BOT_TOKEN, "X-Audit-Log-Reason": "Linked to the roster" } }).catch(() => null);
+  if (res && (res.ok || res.status === 204)) return "";
+  return "⚠️ The <@&" + CONFIG.LINKED_ROLE_ID + "> role couldn't be given" + (res && res.status === 403 ? " (the bot's role must be above it, with Manage Roles)." : ".");
 }
 
 // ---- /forcelink (DMO only): link someone else's Discord account to their roster entry ----
@@ -3031,6 +3046,8 @@ async function forceLinkCommand(env, i, o) {
     if (nm.changed) lines.push(`Their Discord name on the roster was updated: **${nm.from || "blank"}** → **${nm.to}**.`);
     else if (nm.ok === false && !nm.notLinked) lines.push(`⚠️ Their Discord name on the roster wasn't updated: ${nm.error}`);
     if (r) lines.push("", roleSummary(r).replace(/^You have been quarantined/, "They are quarantined").replace("Your Discord roles already match", "Their Discord roles already match"));
+    const lr = await giveLinkedRole(env, target, p);   // [DMO change] Deputy Chief Engineer only
+    if (lr) lines.push(lr.replace("couldn't be given", "couldn't be given to them"));
     lines.push("", "-# Recorded in the audit trail under your name.");
     return editReply(env, i, lines.join("\n").slice(0, 2000));
   } catch (err) {
