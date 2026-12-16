@@ -2153,7 +2153,8 @@ async function eventSchedule(env, i, o) {
           { type: 2, style: 1, label: "Schedule event", custom_id: "evs:go" }].concat(rz ? [
           { type: 2, style: 2, label: ("Use my roster time zone (" + rz + ")").slice(0, 80), custom_id: "evs:roster" }] : []) }] });
     }
-    const when = parseWhen(o.date, o.time, tz);
+    // [DMO change] __start: the time picked with "Schedule it then" (already a moment, so no time zone to read)
+    const when = o.__start ? { ms: Number(o.__start) } : parseWhen(o.date, o.time, tz);
     if (when.error) return editOriginal(env, i, { content: when.error, components: tzRow, allowed_mentions: NO_PINGS });
     if (when.ms < Date.now() + 60000) return editOriginal(env, i, { content: `That's in the past (<t:${ts(when.ms)}:F>). Check the date, time and time zone (${zoneLabel(tz, when.ms)}, ${from}).`, components: tzRow, allowed_mentions: NO_PINGS });
     const minutes = Math.round(Number(o.length) || 30);
@@ -2175,6 +2176,12 @@ async function eventSchedule(env, i, o) {
     const u = caller(i);
     const res = await bridge(env, { action: "scheduleEvent", id: "ev-" + i.id, event: e, byId: u.id, byName: u.username || "" })
       .catch(err => ({ ok: false, error: err.message }));
+    // [DMO change] Too close to another event: offer the earliest time that fits, with the same details.
+    if (!res.ok && res.gap && !res.oneBooking && res.free && env.BOT_KV) {
+      await kvPut(env, "evt:" + u.id, Object.assign({}, o, { __start: res.free, __supName: supervisor || o.__supName || "" }), 3600);
+      return editOriginal(env, i, { content: res.error, embeds: [], allowed_mentions: NO_PINGS,
+        components: [{ type: 1, components: [{ type: 2, style: 1, label: "Schedule it then", custom_id: "evs:then" }] }] });
+    }
     if (!res.ok) return editReply(env, i, res.gap ? res.error : "Couldn't add it to the HQ events: " + res.error);
 
     // Announce it now (the 5-minute check won't announce it again).
@@ -2238,6 +2245,16 @@ async function postBooking(env, e, b) {
 // The "Set your time zone first" buttons: schedule the kept event with the saved device time zone (or the roster one).
 function eventScheduleButton(env, ctx, i) {
   const u = caller(i), roster = i.data.custom_id === "evs:roster";
+  // [DMO change] "Schedule it then": book the same event at the earliest time that fits (kept for an hour).
+  if (i.data.custom_id === "evs:then") {
+    ctx.waitUntil((async () => {
+      const o = await kvGet(env, "evt:" + u.id, null);
+      if (!o) return followup(env, i, "That's already been booked, or the details have expired. Run **/event schedule** again if it isn't on the HQ.");
+      await env.BOT_KV.delete("evt:" + u.id).catch(() => {});
+      return eventSchedule(env, i, o);
+    })().catch(err => followup(env, i, "Couldn't schedule it: " + err.message)));
+    return { type: R.DEFER_UPDATE };
+  }
   ctx.waitUntil((async () => {
     const o = await kvGet(env, "evs:" + u.id, null);
     if (!o) return editOriginal(env, i, { content: "Those event details have expired. Run **/event schedule** again.", components: [], allowed_mentions: NO_PINGS });
@@ -4244,7 +4261,7 @@ async function handleCommunity(i, env, ctx) {
 
   if (i.type === T.COMPONENT && /^rq:(yes|no|claim|release):/.test(i.data.custom_id)) return requestDecisionAction(env, ctx, i);
   if (i.type === T.COMPONENT && /^mk:/.test(i.data.custom_id)) { ctx.waitUntil(marketComponent(env, i)); return { type: R.DEFER_UPDATE }; }
-  if (i.type === T.COMPONENT && /^evs:(go|roster)$/.test(i.data.custom_id)) return eventScheduleButton(env, ctx, i);
+  if (i.type === T.COMPONENT && /^evs:(go|roster|then)$/.test(i.data.custom_id)) return eventScheduleButton(env, ctx, i);
   if ((i.type === T.COMPONENT || i.type === T.MODAL_SUBMIT) && /^evp:/.test(i.data.custom_id)) return evpAction(env, ctx, i);
   if (i.type === T.MODAL_SUBMIT && /^rq:(noform:|loaform$)/.test(i.data.custom_id)) return requestDecisionSubmit(env, ctx, i);
   return null;
