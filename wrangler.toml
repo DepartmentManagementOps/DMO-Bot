@@ -8,8 +8,8 @@ keep_vars = true            # anything else set in the dashboard is kept
 
 [vars]
 # The site's address on the NEW account (Workers & Pages ▸ rna-hq ▸ the *.pages.dev link at the top)
-SHEETS_URL = "https://rna-hq.pages.dev/api/bot"
-HQ_URL = "https://rna-hq.pages.dev/api/public"
+SHEETS_URL = "https://roster.rna-automation.app/api/bot"   # [DMO change] the site's own address (was rna-hq.pages.dev)
+HQ_URL = "https://roster.rna-automation.app/api/public"
 
 [[kv_namespaces]]
 binding = "BOT_KV"
