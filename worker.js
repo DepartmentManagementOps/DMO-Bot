@@ -232,6 +232,7 @@ export default {
       if (!env.SHEETS_SECRET || body.secret !== env.SHEETS_SECRET) return new Response("Not allowed", { status: 403 });
       if (body.type === "selftest") return json({ ok: true, pong: String(body.nonce || "") });   // the site's self-test ping
       if (body.type === "dm") return json(Object.assign({ ok: true }, await syncDm(env, body)));   // [DMO change] answered with whether it was delivered
+      if (body.type === "serverRoles") return json(Object.assign({ ok: true }, await syncRoles(env).catch(e => ({ error: e.message }))));   // [DMO change] for Settings ▸ Market
       // Answered straight away: the roster only waits 5 seconds, and editing the message, giving roles
       // and sending the DM can take longer — the work carries on after the answer (waitUntil).
       const work = (async () => {
@@ -1026,6 +1027,9 @@ async function syncRequest(env, b) {
   let row = null, dmText = null, colour = CONFIG.COLOURS.approved;
   if (b.status === "Claimed") row = type === "award" ? websiteRow(env, `Claimed by ${b.by || "someone"} (website)`) : claimedRow(type, "web", `${b.by || "someone"} (roster)`);
   if (b.status === "Released") row = decisionRow(type, env);
+  // [DMO change] Market items executives approve stay decided on the website.
+  if (type === "market" && b.approval === "exec" && (b.status === "Claimed" || b.status === "Released"))
+    row = websiteRow(env, b.status === "Claimed" ? `Claimed by ${b.by || "someone"} (website)` : "Executives decide this on the website");
   if (b.status === "Approved") row = statusRow(`Approved by ${who}. Adding to the roster…`, "⏳");
   if (b.status === "Done") {
     row = statusRow(`Approved by ${who}`, "✅");
@@ -1045,6 +1049,18 @@ async function syncRequest(env, b) {
         await kvPut(env, "code:" + b.submittedById, c, 48 * 3600);
         dmText += `\n\nYour code **${c.code}** is valid for another 48 hours. Make the changes needed and run **/roster submit** again; you don't need a new code.`;
       }
+    }
+  }
+  // [DMO change] An approved Market purchase whose item gives a role: given now, and taken off when it ends.
+  if (b.status === "Done" && type === "market" && b.roleId && b.submittedById && CONFIG.GUILD_ID) {
+    const res = await fetch(API + `/guilds/${CONFIG.GUILD_ID}/members/${b.submittedById}/roles/${b.roleId}`, { method: "PUT",
+      headers: { Authorization: "Bot " + env.BOT_TOKEN, "X-Audit-Log-Reason": encodeURIComponent(`Market purchase approved: ${b.item || ""}`) } }).catch(() => null);
+    if (res && res.ok) {
+      dmText += "\nYou've been given the role" + (b.ends ? `, until <t:${ts(Date.parse(b.ends))}:D>.` : ".");
+      if (b.ends) { const list = await kvGet(env, "state:perks", []) || []; list.push({ uid: String(b.submittedById), rid: String(b.roleId), item: b.item || "", ends: b.ends }); await kvPut(env, "state:perks", list); }
+    } else {
+      row = statusRow(`Approved by ${who} · role not given (Discord ${res ? res.status : "error"})`, "⚠️");
+      dmText += "\nYour role couldn't be given automatically, so DMO will add it.";
     }
   }
   const rolesToo = b.status === "Done" && (type === "roster" || type === "award") && CONFIG.GUILD_ID;
@@ -4796,7 +4812,7 @@ function marketView(r) {
     if (!x.available) notes.push("unavailable");
     else if (x.cooldownUntil) notes.push(`you can buy again <t:${ts(Date.parse(x.cooldownUntil))}:D>`);
     else if (x.requested) notes.push("request waiting");
-    lines.push(`**${x.name}** · ${x.cost} points · ${x.lasts}${x.cooldown ? " · cooldown " + x.cooldown : ""}${isAutoPerk(x.name) ? " · instant" : ""}${notes.length ? ` (${notes.join(", ")})` : ""}` +
+    lines.push(`**${x.name}** · ${x.cost} points · ${x.lasts}${x.cooldown ? " · cooldown " + x.cooldown : ""}${itemInstant(x) ? " · instant" : ""}${notes.length ? ` (${notes.join(", ")})` : ""}` +
       (x.description ? `\n-# ${cleanLine(x.description, 180)}` : ""));
   });
   if (!(r.items || []).length) lines.push("The shop is empty.");
@@ -4807,9 +4823,9 @@ function marketView(r) {
     (m.cooldownEnds ? ` · cooldown until <t:${ts(Date.parse(m.cooldownEnds))}:D>` : "")).join("\n").slice(0, 1024) });
   const canBuy = r.eligible && !r.frozen ? (r.items || []).filter(x => x.available && !x.cooldownUntil && !x.requested && (r.infinite || (r.points || 0) - (r.waitingCost || 0) >= x.cost)) : [];
   const components = canBuy.length ? [{ type: 1, components: [{ type: 3, custom_id: "mk:pick", placeholder: "Choose an item to request",
-    options: canBuy.slice(0, 25).map(x => ({ label: x.name.slice(0, 100), value: x.name.slice(0, 100), description: (x.cost + " points · " + x.lasts + (isAutoPerk(x.name) ? " · instant" : " · needs approval")).slice(0, 100) })) }] }] : [];
+    options: canBuy.slice(0, 25).map(x => ({ label: x.name.slice(0, 100), value: x.name.slice(0, 100), description: (x.cost + " points · " + x.lasts + (itemInstant(x) ? " · instant" : " · needs approval")).slice(0, 100) })) }] }] : [];
   if (r.eligible && !r.frozen && !canBuy.length && (r.items || []).length) lines.push("", "-# Nothing you can request right now: not enough points, unavailable, on cooldown or already requested.");
-  if ((r.items || []).some(x => isAutoPerk(x.name))) lines.push("", "-# **Instant** perks are Discord roles: you get them straight away. Everything else is approved by DMO first, and points are only taken once it's approved.");
+  if ((r.items || []).some(x => itemInstant(x))) lines.push("", "-# **Instant** items are yours straight away. Everything else is approved first, and points are only taken once it's approved.");
   return { content: "", embeds: [{ author: { name: CONFIG.NAME }, color: CONFIG.COLOURS.info, title: "Market", description: lines.join("\n").slice(0, 4000),
     fields, footer: { text: "Only you can see this" } }], components, allowed_mentions: NO_PINGS };
 }
@@ -4833,13 +4849,28 @@ const perkKey = n => String(n || "").toLowerCase().replace(/permissions?|perms?\
 const perkNames = e => [].concat(e).map(String);                       // a perk's names (one, or a list)
 const perkHas = (e, name) => { const k = perkKey(name); return !!k && perkNames(e).some(n => perkKey(n) === k); };
 function isAutoPerk(itemName) { return (CONFIG.MARKET_AUTO_ROLES || []).some(e => perkHas(e, itemName)); }
-/** The server role for an instant perk → { role } or { error }. */
-async function perkRole(env, itemName) {
-  const want = (CONFIG.MARKET_AUTO_ROLES || []).find(e => perkHas(e, itemName));
-  if (!want || !CONFIG.GUILD_ID) return { error: "not an instant perk" };
+// [DMO change] An item's settings from the roster (Settings ▸ Market): approval auto / dmo / exec, and the role it gives.
+// An item with no setting (an older roster) is left to the list above.
+const itemInstant = x => x && x.approval ? x.approval === "auto" : isAutoPerk(x && (x.name || x.item));
+/** [DMO change] The server's roles, for Settings ▸ Market; perks: the role each item on the list above is matched to by name. */
+async function syncRoles(env) {
+  if (!CONFIG.GUILD_ID) return { error: "no server set" };
   const roles = await discord(env, "GET", `/guilds/${CONFIG.GUILD_ID}/roles`);
-  const role = roles.find(r => perkHas(want, r.name));
-  if (!role) return { error: `There's no **${perkNames(want).join("** or **")}** role in the server.` };
+  const me = await discord(env, "GET", `/guilds/${CONFIG.GUILD_ID}/members/${CONFIG.APP_ID}`).catch(() => null);
+  const pos = {}; roles.forEach(r => { pos[r.id] = r.position; });
+  const top = me && me.roles && me.roles.length ? Math.max(...me.roles.map(id => pos[id] || 0)) : Infinity;
+  const perks = {};
+  (CONFIG.MARKET_AUTO_ROLES || []).forEach(e => { const r = roles.find(ro => perkHas(e, ro.name)); if (r) perks[perkKey(perkNames(e)[0])] = r.id; });
+  return { roles: roles.filter(r => r.id !== CONFIG.GUILD_ID && !r.managed).sort((a, b) => b.position - a.position)
+    .map(r => ({ id: r.id, name: r.name, color: r.color, usable: r.position < top })), perks };
+}
+/** The server role for an instant perk → { role } or { error }. roleId: the one set on the roster (else matched by name). */
+async function perkRole(env, itemName, roleId) {
+  const want = (CONFIG.MARKET_AUTO_ROLES || []).find(e => perkHas(e, itemName));
+  if ((!want && !roleId) || !CONFIG.GUILD_ID) return { error: "not an instant perk" };
+  const roles = await discord(env, "GET", `/guilds/${CONFIG.GUILD_ID}/roles`);
+  const role = roleId ? roles.find(r => r.id === roleId) : roles.find(r => perkHas(want, r.name));   // [DMO change] roleId
+  if (!role) return { error: roleId ? "The role set for this item isn't in the server any more." : `There's no **${perkNames(want).join("** or **")}** role in the server.` };
   const me = await discord(env, "GET", `/guilds/${CONFIG.GUILD_ID}/members/${CONFIG.APP_ID}`).catch(() => null);
   const pos = {}; roles.forEach(r => { pos[r.id] = r.position; });
   const top = me && me.roles && me.roles.length ? Math.max(...me.roles.map(id => pos[id] || 0)) : Infinity;
@@ -4848,22 +4879,25 @@ async function perkRole(env, itemName) {
 }
 async function marketInstant(env, i, u, chk, fail) {
   const staffNote = " Nothing was taken. Let DMO know.";
-  const pr = await perkRole(env, chk.item).catch(e => ({ error: e.message }));
+  // [DMO change] An instant item may give no role (set on the roster): then it's only recorded.
+  const wantsRole = !!chk.roleId || (!chk.roleSet && isAutoPerk(chk.item));   // roleSet: a role (or none) chosen on the roster
+  const pr = wantsRole ? await perkRole(env, chk.item, chk.roleId).catch(e => ({ error: e.message })) : { role: null };
   if (pr.error) return fail(pr.error + staffNote);
-  const member = await discord(env, "GET", `/guilds/${CONFIG.GUILD_ID}/members/${u.id}`).catch(() => null);
-  if (!member) return fail("You need to be in the server to get this perk.");
-  // Already have it (given by hand, or bought earlier): buying it wouldn't add anything, and its end date would take the role away.
-  if ((member.roles || []).includes(pr.role.id)) return fail(`You already have the **${pr.role.name}** role, so there's nothing to buy.`);
-  const reason = encodeURIComponent(`Market purchase: ${chk.item}`);
-  const roleUrl = `/guilds/${CONFIG.GUILD_ID}/members/${u.id}/roles/${pr.role.id}`;
-  const give = await fetch(API + roleUrl, { method: "PUT", headers: { Authorization: "Bot " + env.BOT_TOKEN, "X-Audit-Log-Reason": reason } });
-  if (!give.ok) return fail(`Couldn't give you the **${pr.role.name}** role (Discord ${give.status}).` + staffNote);
+  const roleUrl = pr.role ? `/guilds/${CONFIG.GUILD_ID}/members/${u.id}/roles/${pr.role.id}` : "";
+  if (pr.role) {
+    const member = await discord(env, "GET", `/guilds/${CONFIG.GUILD_ID}/members/${u.id}`).catch(() => null);
+    if (!member) return fail("You need to be in the server to get this perk.");
+    // Already have it (given by hand, or bought earlier): buying it wouldn't add anything, and its end date would take the role away.
+    if ((member.roles || []).includes(pr.role.id)) return fail(`You already have the **${pr.role.name}** role, so there's nothing to buy.`);
+    const give = await fetch(API + roleUrl, { method: "PUT", headers: { Authorization: "Bot " + env.BOT_TOKEN, "X-Audit-Log-Reason": encodeURIComponent(`Market purchase: ${chk.item}`) } });
+    if (!give.ok) return fail(`Couldn't give you the **${pr.role.name}** role (Discord ${give.status}).` + staffNote);
+  }
   const res = await bridge(env, { action: "marketBuy", auto: true, item: chk.item, byId: u.id, byName: u.username || "" }).catch(e => ({ ok: false, error: e.message }));
   if (!res.ok) {                                           // not recorded: take the role back, nothing was spent
-    await fetch(API + roleUrl, { method: "DELETE", headers: { Authorization: "Bot " + env.BOT_TOKEN, "X-Audit-Log-Reason": encodeURIComponent("Market purchase failed") } }).catch(() => {});
+    if (roleUrl) await fetch(API + roleUrl, { method: "DELETE", headers: { Authorization: "Bot " + env.BOT_TOKEN, "X-Audit-Log-Reason": encodeURIComponent("Market purchase failed") } }).catch(() => {});
     return fail(res.error);
   }
-  if (res.ends) {                                          // taken off again by the 5-minute job when it runs out
+  if (res.ends && pr.role) {                               // taken off again by the 5-minute job when it runs out
     const list = await kvGet(env, "state:perks", []) || [];
     list.push({ uid: u.id, rid: pr.role.id, item: res.item, ends: res.ends });
     await kvPut(env, "state:perks", list);
@@ -4872,9 +4906,9 @@ async function marketInstant(env, i, u, chk, fail) {
   const content = ["**Market Purchase** (instant)", `Discord Username: ${u.username} (<@${u.id}>)`, `Roblox Username: ${chk.roblox || "—"}`,
     `Item: ${res.item}`, `Cost: ${res.cost} points` + (res.infinite ? "" : ` (${res.after} left)`), `Lasts: ${chk.lasts}` + (res.ends ? ` · until <t:${ts(Date.parse(res.ends))}:D>` : "")].join("\n");
   await discord(env, "POST", `/channels/${requestChannel("market")}/messages`, { content, allowed_mentions: NO_PINGS,
-    components: [statusRow(`Bought · ${pr.role.name} role given`, "✅")] }).catch(() => {});
+    components: [statusRow(pr.role ? `Bought · ${pr.role.name} role given` : "Bought", "✅")] }).catch(() => {});
   return editOriginal(env, i, { content: "", allowed_mentions: NO_PINGS, embeds: [{ author: { name: CONFIG.NAME }, color: CONFIG.COLOURS.approved,
-    title: "Perk bought", description: `You now have the **${pr.role.name}** role.` + (res.ends ? ` It lasts until <t:${ts(Date.parse(res.ends))}:F>.` : " It's permanent."),
+    title: pr.role ? "Perk bought" : "Bought", description: (pr.role ? `You now have the **${pr.role.name}** role.` : `You bought **${res.item}**.`) + (res.ends ? ` It lasts until <t:${ts(Date.parse(res.ends))}:F>.` : " It's permanent."),
     fields: [{ name: "Cost", value: res.cost + " points", inline: true }, { name: "Points left", value: res.infinite ? "∞" : String(res.after), inline: true }]
       .concat(res.cooldownEnds ? [{ name: "Buy again from", value: `<t:${ts(Date.parse(res.cooldownEnds))}:D>`, inline: true }] : []),
     footer: { text: "Only you can see this" } }],
@@ -4899,27 +4933,29 @@ async function cronPerks(env, now) {
  *  before instant perks): the roster's purchases that ended in the last 60 days. The role comes off each linked Discord
  *  account once per purchase, unless the same person has the same perk still running (or bought for good). */
 async function cronSitePerks(env, now) {
-  if (!CONFIG.GUILD_ID || !env.BOT_KV || !linked(env) || !(CONFIG.MARKET_AUTO_ROLES || []).length) return "";
+  if (!CONFIG.GUILD_ID || !env.BOT_KV || !linked(env)) return "";
   if (now - (Number(await kvGet(env, "state:perksSiteAt", 0)) || 0) < 15 * 60000) return "";
   await kvPut(env, "state:perksSiteAt", now);
   const r = await bridge(env, { action: "perksEnded" });
   if (!r.ok) throw new Error(r.error || "roster unreachable");
-  const perkOf = item => (CONFIG.MARKET_AUTO_ROLES || []).find(e => perkHas(e, item));
-  const keyOf = e => perkKey(perkNames(e)[0]);
+  // [DMO change] The role each item gives (set on the roster, x.roleId), else matched by name from the list above.
+  // Keyed by role: someone with another purchase still running that gives the same role keeps it.
+  const perkOf = x => x.roleId === "none" ? null : x.roleId ? "id:" + x.roleId : (CONFIG.MARKET_AUTO_ROLES || []).find(e => perkHas(e, x.item));
+  const keyOf = e => typeof e === "string" ? e : perkKey(perkNames(e)[0]);
   const held = new Set();
-  (r.still || []).forEach(x => { const e = perkOf(x.item); if (!e) return;
+  (r.still || []).forEach(x => { const e = perkOf(x); if (!e) return;
     if (x.emp) held.add("e:" + x.emp + ":" + keyOf(e)); if (x.username) held.add("u:" + x.username + ":" + keyOf(e)); });
   const doneList = await kvGet(env, "state:perksSiteDone", []) || [];
   const done = new Set(doneList.map(String));
-  const todo = (r.ended || []).filter(x => !done.has(String(x.id)) && perkOf(x.item));
+  const todo = (r.ended || []).filter(x => !done.has(String(x.id)) && perkOf(x));
   if (!todo.length) return "";
   const roles = await discord(env, "GET", `/guilds/${CONFIG.GUILD_ID}/roles`);
   let removed = 0, calls = 0; const noLink = [];
   for (const x of todo) {
     if (calls >= 10) break;                                              // the rest next time
-    const e = perkOf(x.item), k = keyOf(e);
+    const e = perkOf(x), k = keyOf(e);
     if ((x.emp && held.has("e:" + x.emp + ":" + k)) || (x.username && held.has("u:" + String(x.username).toLowerCase() + ":" + k))) { done.add(String(x.id)); continue; }
-    const role = roles.find(ro => perkHas(e, ro.name));
+    const role = typeof e === "string" ? roles.find(ro => ro.id === x.roleId) : roles.find(ro => perkHas(e, ro.name));
     if (!role) continue;
     if (!(x.discordIds || []).length) { noLink.push(x.username || x.emp); continue; }   // tried again once they link
     let all = true;
@@ -4951,13 +4987,14 @@ async function marketComponent(env, i) {
       const x = (r.items || []).find(it => it.name.slice(0, 100) === name);
       if (!x) return editOriginal(env, i, Object.assign(marketView(r), { content: "That item isn't in the shop any more." }));
       const after = r.infinite ? "∞" : String((r.points || 0) - (r.waitingCost || 0) - x.cost);
-      const instant = isAutoPerk(x.name);
+      const instant = itemInstant(x);   // [DMO change] as set on the roster
       return editOriginal(env, i, { content: "", allowed_mentions: NO_PINGS, embeds: [{ author: { name: CONFIG.NAME }, color: CONFIG.COLOURS.draft, title: instant ? "Buy this perk?" : "Request this purchase?",
         description: x.description ? cleanLine(x.description, 1000) : "",
         fields: [{ name: "Item", value: x.name, inline: true }, { name: "Cost", value: x.cost + " points", inline: true },
           { name: instant ? "Points after" : "Points after approval", value: after, inline: true }, { name: "Lasts", value: x.lasts, inline: true },
           { name: "Cooldown", value: x.cooldown || "None", inline: true }],
-        footer: { text: instant ? "Instant: the points are taken and you get the role straight away." : "Needs DMO approval: after requesting, open a Misc ticket in #support-line. Points are only taken once it's approved." } }],
+        footer: { text: instant ? "Instant: the points are taken straight away" + (x.roleId || (!x.roleSet && isAutoPerk(x.name)) ? " and you get the role." : ".")
+          : (x.approval === "exec" ? "Needs executive approval" : "Needs DMO approval") + ": after requesting, open a Misc ticket in #support-line. Points are only taken once it's approved." } }],
         components: [{ type: 1, components: [{ type: 2, style: 3, label: instant ? "Buy now" : "Request purchase", custom_id: "mk:buy" }, { type: 2, style: 2, label: "Back", custom_id: "mk:back" }] }] });
     }
     if (id === "mk:buy") {
@@ -4966,15 +5003,17 @@ async function marketComponent(env, i) {
       const item = ((e.fields || []).find(f => f.name === "Item") || {}).value || "";
       const u = caller(i);
       const fail = (msg) => editOriginal(env, i, { content: "", allowed_mentions: NO_PINGS, embeds: [{ author: { name: CONFIG.NAME }, color: CONFIG.COLOURS.denied,
-        title: isAutoPerk(item) ? "Not bought" : "Request not sent", description: msg || "The roster didn't answer." }],
+        title: "Couldn't go ahead", description: msg || "The roster didn't answer." }],
         components: [{ type: 1, components: [{ type: 2, style: 2, label: "Back to the Market", custom_id: "mk:back" }] }] });
       const chk = await bridge(env, { action: "marketCheck", byId: u.id, byName: u.username || "", item });
       if (!chk.ok) return fail(chk.error);
-      if (isAutoPerk(chk.item)) return marketInstant(env, i, u, chk, fail);
+      if (itemInstant(Object.assign({ name: chk.item }, chk))) return marketInstant(env, i, u, chk, fail);
       const content = ["**Market Purchase**", `Discord Username: ${u.username} (<@${u.id}>)`, `Roblox Username: ${chk.roblox || "—"}`,
         `Item: ${chk.item}`, `Cost: ${chk.cost} points`, `Points: ${chk.infinite ? "∞" : chk.points + (chk.spoken ? ` (${chk.spoken} already requested)` : "")}`,
         `Lasts: ${chk.lasts}` + (chk.cooldown ? ` · Cooldown: ${chk.cooldown}` : "")].join("\n");
-      const msg = await discord(env, "POST", `/channels/${requestChannel("market")}/messages`, { content, allowed_mentions: NO_PINGS, components: [decisionRow("market", env)] });
+      // [DMO change] Executive items are decided on the website, like awards.
+      const msg = await discord(env, "POST", `/channels/${requestChannel("market")}/messages`, { content: content + (chk.approval === "exec" ? "\nApproved by: Executives" : ""), allowed_mentions: NO_PINGS,
+        components: [chk.approval === "exec" ? websiteRow(env, "Executives decide this on the website") : decisionRow("market", env)] });
       const q = await bridge(env, { action: "request", id: "market-" + msg.id, title: "Market Purchase", details: { item: chk.item },
         submittedBy: callerName(i), submittedById: u.id, byName: u.username || "" }).catch(err => ({ ok: false, error: err.message }));
       if (!q.ok) {
