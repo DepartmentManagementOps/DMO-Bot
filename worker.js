@@ -4687,8 +4687,16 @@ async function discordFiles(env, method, path, payload, files) {
   form.append("payload_json", JSON.stringify(payload));
   files.forEach((f, k) => form.append(`files[${k}]`, new Blob([f.data], { type: f.type }), f.name));
   const res = await fetch(API + path, { method: method, headers: { "Authorization": "Bot " + env.BOT_TOKEN }, body: form });
-  if (!res.ok) throw new Error(`Discord ${res.status}: ${(await res.text()).slice(0, 300)}`);
+  if (!res.ok) throw new Error(discordError(res.status, await res.text(), path));
   return res.json();
+}
+/** [DMO change] Discord's refusals in plain words: a channel the bot can't see or post in is named, with the fix. */
+function discordError(status, text, path) {
+  const ch = (String(path).match(/\/channels\/(\d+)/) || [])[1];
+  let code = 0; try { code = JSON.parse(text).code; } catch (e) {}
+  if (ch && (code === 50001 || code === 10003)) return `The bot can't see <#${ch}> (channel ${ch}). In that channel's settings, give the bot's role **View Channel**, **Send Messages**, **Embed Links**, **Attach Files** and **Read Message History** — or check the channel still exists (Settings ▸ Bot on the roster sets it). (Discord ${status} ${code})`;
+  if (ch && code === 50013) return `The bot can see <#${ch}> but isn't allowed to post there (missing **Send Messages**, **Embed Links** or **Attach Files**). (Discord ${status} ${code})`;
+  return `Discord ${status}: ${String(text).slice(0, 300)}`;
 }
 
 async function discord(env, method, path, body) {
@@ -4697,7 +4705,7 @@ async function discord(env, method, path, body) {
     headers: { "Authorization": "Bot " + env.BOT_TOKEN, "Content-Type": "application/json" },
     body: body ? JSON.stringify(body) : undefined
   });
-  if (!res.ok) throw new Error(`Discord ${res.status}: ${(await res.text()).slice(0, 300)}`);
+  if (!res.ok) throw new Error(discordError(res.status, await res.text(), path));
   return res.status === 204 ? null : res.json();
 }
 
