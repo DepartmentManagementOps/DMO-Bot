@@ -4658,10 +4658,16 @@ async function discord(env, method, path, body) {
 // Returns { dm: "delivered" } or { dm: "failed", why } so the site can record it on the case and its post.
 async function syncDm(env, b) {
   const id = String(b.userId || "").replace(/\D/g, "");
-  if (!/^\d{17,20}$/.test(id) || !b.embed) return { dm: "failed", why: "no valid Discord ID" };
+  if (!/^\d{17,20}$/.test(id) || (!b.embed && !b.content)) return { dm: "failed", why: "no valid Discord ID" };
   const e = b.embed;
   try {
     const ch = await discord(env, "POST", "/users/@me/channels", { recipient_id: id });
+    // [DMO change] content: a plain message, as a person would send it (application decisions), in as many
+    // messages as it takes (2000 characters each, split at line breaks)
+    if (b.content) {
+      for (const part of splitText(String(b.content).slice(0, 6000), 2000)) await discord(env, "POST", `/channels/${ch.id}/messages`, { allowed_mentions: NO_PINGS, content: part });
+      return { dm: "delivered" };
+    }
     await discord(env, "POST", `/channels/${ch.id}/messages`, { allowed_mentions: NO_PINGS, embeds: [{ author: { name: CONFIG.NAME }, title: String(e.title || "").slice(0, 200),
       description: String(e.description || "").slice(0, 4000), color: Number(e.color) || CONFIG.COLOURS.denied,
       footer: e.footer ? { text: String(e.footer).slice(0, 200) } : undefined, timestamp: new Date().toISOString() }] });
@@ -4672,6 +4678,20 @@ async function syncDm(env, b) {
       : /10013|Unknown User/i.test(t) ? "no Discord user with that ID" : /\b429\b/.test(t) ? "Discord rate limit" : "Discord error (" + t.slice(0, 80) + ")";
     return { dm: "failed", why };
   }
+}
+
+// [DMO change] Text in pieces of at most max characters, broken at a line break where there is one.
+function splitText(text, max) {
+  const out = [];
+  let t = text;
+  while (t.length > max) {
+    let cut = t.lastIndexOf("\n", max);
+    if (cut < max / 2) cut = max;
+    out.push(t.slice(0, cut));
+    t = t.slice(cut).replace(/^\n/, "");
+  }
+  if (t) out.push(t);
+  return out;
 }
 
 async function dm(env, userId, message) {
