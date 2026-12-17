@@ -24,7 +24,7 @@
 //              ranks and awards come from the roster as you type; LOA is MR+ only.
 //              Roster + LOA requests can be approved or denied right here too
 //              (reviewers), or on the roster's Approvals page.
-//   /event schedule|cancel|list, /profile, /leaderboard, /mystats, /link, /forcelink (DMO), /kudos,
+//   /event schedule|cancel|list, /profile, /leaderboard, /mystats, /link, /forcelink (DMO), /updateroles (DMO), /kudos,
 //   /roster start|submit -> see "COMMUNITY FEATURES" further down.
 //   Every 5 minutes (Cron Trigger "*/5 * * * *"): event announcements and
 //   reminders, promotion posts, announcement mirror, Monday digest,
@@ -3088,6 +3088,35 @@ async function forceLinkCommand(env, i, o) {
   }
 }
 
+// ---- [DMO change] /updateroles (DMO only): bring someone's Discord roles in line with the roster ----
+// Nothing is linked or changed on the roster: it uses their existing link, else the roster entry with their Discord
+// name. For anyone not linked whose Discord name isn't on the roster, /forcelink is the way.
+async function updateRolesCommand(env, i, o) {
+  try {
+    const u = caller(i);
+    const target = String(o.member || "");
+    const tu = (((i.data || {}).resolved || {}).users || {})[target] || {};
+    if (!target) return editReply(env, i, "Pick the server member.");
+    if (tu.bot) return editReply(env, i, "Bots aren't on the roster.");
+    if (!CONFIG.GUILD_ID) return editReply(env, i, "Role sync isn't set up (the server ID is missing).");
+    const rv = await reviewerCheck(env, u, true);
+    if (!rv.ok) return editReply(env, i, rv.unknown ? rv.reason : rv.reason.replace("do that", "update someone's roles"));
+    const l = await bridge(env, { action: "links", discordId: target }).catch(() => null);
+    const link = l && l.ok && (l.links || [])[0];
+    const r = link && link.emp ? await syncRolesFor(env, target, link.emp).catch(err => ({ error: err.message }))
+      : tu.username ? await syncRolesFor(env, target, "", undefined, { discord: tu.username }).catch(err => ({ error: err.message }))
+      : { error: "they couldn't be found" };
+    if (!link && r.error && /isn't on the roster/.test(r.error))
+      return editReply(env, i, `<@${target}> isn't linked, and their Discord name (**${tu.username || "?"}**) isn't on the roster. Use **/forcelink** to link them to their roster entry.`);
+    const head = link ? `<@${target}>'s roles were checked against their roster entry (employee #${link.emp}).`
+      : `<@${target}> isn't linked, so their roles were checked against the roster entry under their Discord name (**${tu.username}**).`;
+    const summary = roleSummary(r).replace(/^You have been quarantined/, "They are quarantined").replace("Your Discord roles already match", "Their Discord roles already match");
+    return editReply(env, i, [head, "", summary].join("\n").slice(0, 2000));
+  } catch (err) {
+    await editReply(env, i, "Couldn't update their roles: " + err.message).catch(() => {});
+  }
+}
+
 // ---- /loa (Management+): start, end, reason -> the LOA request flow ----
 // Posted in the LOA request format; reviewers approve in Discord (dates already
 // filled in) or on the roster's Approvals page -> addManagementLOA.
@@ -4254,7 +4283,7 @@ async function handleCommunity(i, env, ctx) {
     // /roster (start, update, submit): only for members who've verified (they have the Verified role).
     if (name === "roster" && !isVerified(i))
       return reply("You need to verify first. Get the <@&" + VERIFIED_ROLE + "> role, then run /roster again.");
-    const needsRoster = ["event", "profile", "leaderboard", "mystats", "myloa", "loaedit", "link", "forcelink", "roster", "kudos"].indexOf(name) !== -1;
+    const needsRoster = ["event", "profile", "leaderboard", "mystats", "myloa", "loaedit", "link", "forcelink", "updateroles", "roster", "kudos"].indexOf(name) !== -1;
     if (needsRoster && !linked(env) && !(name === "event" && (f.sub === "list" || f.sub === "log"))) return reply("The roster isn't linked yet.");
     if (name === "event" && f.sub === "schedule") { ctx.waitUntil(o.title && o.date && o.time ? eventSchedule(env, i, o) : evpOpen(env, i, o)); return deferred(); }
     if (name === "event" && f.sub === "cancel") { ctx.waitUntil(eventCancel(env, i, o)); return deferred(); }
@@ -4270,6 +4299,7 @@ async function handleCommunity(i, env, ctx) {
     if (name === "market") { ctx.waitUntil(marketCommand(env, i)); return deferred(); }
     if (name === "link") { ctx.waitUntil(linkCommand(env, i, o)); return deferred(); }
     if (name === "forcelink") { ctx.waitUntil(forceLinkCommand(env, i, o)); return deferred(); }
+    if (name === "updateroles") { ctx.waitUntil(updateRolesCommand(env, i, o)); return deferred(); }   // [DMO change]
     if (name === "roster" && f.sub === "start") { ctx.waitUntil(rosterStart(env, i)); return deferred(); }
     if (name === "roster" && f.sub === "update") { ctx.waitUntil(openRequestPanel(env, i, "roster", { updateOnly: true })); return deferred(); }
     if (name === "roster" && f.sub === "submit") { ctx.waitUntil(rosterSubmit(env, i, o)); return deferred(); }
@@ -4346,6 +4376,8 @@ const COMMUNITY_COMMANDS = [
   { name: "forcelink", description: "DMO only: link someone's Discord account to their roster entry for them", dm_permission: false, options: [
     { type: 6, name: "member", description: "The server member to link", required: true },
     { type: 3, name: "name", description: "Their roster name (start typing)", required: true, autocomplete: true, max_length: 60 }] },
+  { name: "updateroles", description: "DMO only: update someone's Discord roles to match the roster (doesn't link them)", dm_permission: false, options: [   // [DMO change]
+    { type: 6, name: "member", description: "The server member", required: true }] },
   { name: "roster", description: "Apply to be rostered, or update your rank / details", dm_permission: false, options: [
     { type: 1, name: "start", description: "New members, step 1: get your code to type in the in-game chat" },
     { type: 1, name: "update", description: "Already on the roster: request a rank or details change" },
