@@ -5147,7 +5147,9 @@ async function selfTest(env) {
     const st = site.settings || {};
     if (st.approvalsPaused || st.frozen) add("Roster settings", "warn", [st.approvalsPaused && "approvals are paused", st.frozen && "the roster is frozen for changes"].filter(Boolean).join("; "));
     const j = site.jobs || {}, aj = ago(j.approvals), dj = ago(j.daily);
-    add("Website background jobs", aj === null || aj > 120 || dj === null || dj > 26 * 60 ? "warn" : "ok",
+    const jf = Array.isArray(j.failing) ? j.failing : [];   // [DMO change] jobs the website says are failing now
+    if (jf.length) add("Website background jobs", "fail", jf.map(x => `${x.key} (${String(x.error).slice(0, 80)})`).join("; "), "Settings ▸ Health on the website shows each one. They're tried again by themselves");
+    else add("Website background jobs", aj === null || aj > 120 || dj === null || dj > 26 * 60 ? "warn" : "ok",
       `approvals job ${aj === null ? "never ran" : aj + " min ago"}, daily job ${dj === null ? "never ran" : Math.round(dj / 60) + " h ago"}`);
   }
 
