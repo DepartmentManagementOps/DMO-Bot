@@ -24,7 +24,7 @@
 //              ranks and awards come from the roster as you type; LOA is MR+ only.
 //              Roster + LOA requests can be approved or denied right here too
 //              (reviewers), or on the roster's Approvals page.
-//   /event schedule|cancel|list, /profile, /leaderboard, /mystats, /link, /forcelink (DMO), /updateroles (DMO), /kudos,
+//   /profile, /leaderboard, /mystats, /link, /forcelink (DMO), /updateroles (DMO), /kudos,
 //   /roster start|submit -> see "COMMUNITY FEATURES" further down.
 //   Every 5 minutes (Cron Trigger "*/5 * * * *"): event announcements and
 //   reminders, promotion posts, announcement mirror, Monday digest,
@@ -108,8 +108,8 @@ const CONFIG = {
 // reads them every few minutes (bridge action botConfig) and puts back its own default for anything not set there.
 // It also reports its defaults, and every hour the server's channels and roles, so the page can show names.
 const SITE_SETTINGS = ["APPROVAL_CHANNEL_ID", "EVENT_LOG_CHANNEL_ID", "REQUEST_CHANNELS.roster", "REQUEST_CHANNELS.award", "REQUEST_CHANNELS.loa",
-  "MARKET_LOG_CHANNEL_ID", "MARKET_TICKET_CHANNEL_ID", "EVENT_BOOKINGS_CHANNEL_ID", "EVENTS_CHANNEL_ID", "ANNOUNCE_CHANNEL_ID", "DIGEST_CHANNEL_ID", "QUOTA_CHANNEL_ID", "LINKED_ROLE_ID",
-  "SELFTEST_CHANNEL_ID", "AUTOLINK_LOG_CHANNEL_ID", "APPROVER_ROLE_ID", "DMO_ROLE_ID", "AWARD_PING_ROLE_ID", "CPM_ROLE_ID", "EVENT_PING_ROLE_ID",
+  "MARKET_LOG_CHANNEL_ID", "MARKET_TICKET_CHANNEL_ID", "ANNOUNCE_CHANNEL_ID", "DIGEST_CHANNEL_ID", "QUOTA_CHANNEL_ID", "LINKED_ROLE_ID",
+  "SELFTEST_CHANNEL_ID", "AUTOLINK_LOG_CHANNEL_ID", "APPROVER_ROLE_ID", "DMO_ROLE_ID", "AWARD_PING_ROLE_ID", "CPM_ROLE_ID",
   "ROLE_HOLD_ROLE_ID", "PING_IN_APPROVAL_LOG", "PING_IN_EVENT_LOG", "ROLE_AUTO_SYNC", "AUTO_LINK", "APPROVAL_REMINDER_HOURS", "ROLE_CHANGES_PER_RUN"];
 const cfgGet = k => k.split(".").reduce((o, p) => (o == null ? undefined : o[p]), CONFIG);
 const cfgSet = (k, v) => { const ps = k.split("."), last = ps.pop(); const o = ps.reduce((x, p) => (x[p] = x[p] || {}), CONFIG); o[last] = v; };
@@ -1843,7 +1843,7 @@ async function robloxHeadshot(username) {
 
 // =====================================================================
 // COMMUNITY FEATURES (spec 2026-10-09)
-//   /event schedule | cancel | list     events on the HQ (Management+ to change)
+//   (/event schedule, cancel, edit and list: removed 2026-12-27) [DMO change]
 //   /profile [member]                   public profile card
 //   /leaderboard                        this month's top hosts + attendees
 //   /mystats                            your month: events by type, quota, LOA, Market points
@@ -4275,7 +4275,7 @@ async function handleCommunity(i, env, ctx) {
     const typed = String(focused.value || "");
     let choices = [];
     try {
-      if (focused.name === "event") choices = await Promise.race([suggestEvents(env, typed), new Promise(r => setTimeout(() => r([]), 2500))]);
+      if (focused.name === "event") choices = [];   // [DMO change] event bookings are removed: nothing to pick
       else if (focused.name === "type" && name === "event") {
         const types = EVENT_TYPES_CACHE ? EVENT_TYPES_CACHE.types : null;
         choices = EVENT_TYPES.filter(t => !types || !types[t] || types[t].enabled).filter(t => !typed || t.toLowerCase().indexOf(typed.toLowerCase()) !== -1).slice(0, 25).map(t => ({ name: t, value: t }));
@@ -4306,10 +4306,9 @@ async function handleCommunity(i, env, ctx) {
       return reply("You need to verify first. Get the <@&" + VERIFIED_ROLE + "> role, then run /roster again.");
     const needsRoster = ["event", "profile", "leaderboard", "mystats", "myloa", "loaedit", "link", "forcelink", "updateroles", "roster", "kudos"].indexOf(name) !== -1;
     if (needsRoster && !linked(env) && !(name === "event" && (f.sub === "list" || f.sub === "log"))) return reply("The roster isn't linked yet.");
-    if (name === "event" && f.sub === "schedule") { ctx.waitUntil(o.title && o.date && o.time ? eventSchedule(env, i, o) : evpOpen(env, i, o)); return deferred(); }
-    if (name === "event" && f.sub === "cancel") { ctx.waitUntil(eventCancel(env, i, o)); return deferred(); }
-    if (name === "event" && f.sub === "edit") { ctx.waitUntil(eventEdit(env, i, o)); return deferred(); }
-    if (name === "event" && f.sub === "list") { ctx.waitUntil(eventList(env, i)); return deferred(o); }
+    // [DMO change] Event bookings are removed (Pentagon, 2026-12-27). Until /register is visited Discord still lists the
+    // old commands, so they get a plain answer. eventSchedule, evp*, eventCancel, eventEdit and eventList are no longer called.
+    if (name === "event" && ["schedule", "cancel", "edit", "list"].includes(f.sub)) return reply(BOOKINGS_OFF);
     if (name === "event" && f.sub === "log") return eventLogStart(env, ctx, o, i);
     if (name === "profile") { ctx.waitUntil(profileCommand(env, i, o)); return deferred(o); }
     if (name === "leaderboard") { ctx.waitUntil(leaderboardCommand(env, i)); return deferred(o); }
@@ -4328,43 +4327,20 @@ async function handleCommunity(i, env, ctx) {
 
   if (i.type === T.COMPONENT && /^rq:(yes|no|claim|release):/.test(i.data.custom_id)) return requestDecisionAction(env, ctx, i);
   if (i.type === T.COMPONENT && /^mk:/.test(i.data.custom_id)) { ctx.waitUntil(marketComponent(env, i)); return { type: R.DEFER_UPDATE }; }
-  if (i.type === T.COMPONENT && /^evs:(go|roster|then)$/.test(i.data.custom_id)) return eventScheduleButton(env, ctx, i);
-  if ((i.type === T.COMPONENT || i.type === T.MODAL_SUBMIT) && /^evp:/.test(i.data.custom_id)) return evpAction(env, ctx, i);
+  // [DMO change] A booking form still open from before: closed.
+  if ((i.type === T.COMPONENT || i.type === T.MODAL_SUBMIT) && /^ev[sp]:/.test(i.data.custom_id)) return { type: R.UPDATE, data: { content: BOOKINGS_OFF, embeds: [], components: [] } };
   if (i.type === T.MODAL_SUBMIT && /^rq:(noform:|loaform$)/.test(i.data.custom_id)) return requestDecisionSubmit(env, ctx, i);
   return null;
 }
 
 // The new slash commands (added to the list in registerCommands).
+const BOOKINGS_OFF = "Event bookings have been removed.";   // [DMO change]
 const COMMUNITY_COMMANDS = [
   { name: "market", description: "See the Market and request a purchase with your points (Management+)", dm_permission: false },
-  { name: "event", description: "Events: log one for approval, or schedule, cancel and list HQ events", dm_permission: false, options: [
-    { type: 1, name: "schedule", description: "Book an event: pick the type, day and a free start time (Management+)", options: [
-      { type: 3, name: "title", description: "Optional: type it all in instead of using the form", required: false, max_length: 100 },
-      { type: 3, name: "date", description: "Optional: DD/MM/YYYY, YYYY-MM-DD, today or tomorrow", required: false, max_length: 12 },
-      { type: 3, name: "time", description: "Optional: start time, 24-hour HH:MM (e.g. 19:30)", required: false, max_length: 8 },
-      { type: 4, name: "length", description: "Optional: length in minutes (default 30)", required: false, min_value: 5, max_value: 720 },
-      { type: 3, name: "timezone", description: "The time zone you typed the time in (default: your device's, else your roster one)", required: false, autocomplete: true, max_length: 40 },
-      { type: 3, name: "host", description: "Host (default: you)", required: false, autocomplete: true, max_length: 60 },
-      { type: 3, name: "description", description: "What it's about", required: false, max_length: 1000 },
-      { type: 6, name: "supervisor", description: "Supervisor, if the event needs one (System Inspector or above)", required: false }] },
-    { type: 1, name: "cancel", description: "Cancel an event you booked", options: [
-      { type: 3, name: "event", description: "Start typing the event's name", required: true, autocomplete: true }] },
-    { type: 1, name: "edit", description: "Change an event you booked: delay it, new time, length, co-hosts, supervisor, notes", options: [
-      { type: 3, name: "event", description: "Start typing the event's name", required: true, autocomplete: true },
-      { type: 4, name: "delay", description: "Push it back by this many minutes", required: false, min_value: 1, max_value: 720 },
-      { type: 3, name: "date", description: "New date: DD/MM/YYYY, YYYY-MM-DD, today or tomorrow (default: the same day)", required: false, max_length: 12 },
-      { type: 3, name: "time", description: "New start time, 24-hour HH:MM, in your time zone", required: false, max_length: 8 },
-      { type: 4, name: "length", description: "New length in minutes", required: false, min_value: 5, max_value: 720 },
-      { type: 6, name: "add_cohost", description: "Add a co-host", required: false },
-      { type: 6, name: "remove_cohost", description: "Remove a co-host", required: false },
-      { type: 6, name: "supervisor", description: "New supervisor (System Inspector or above)", required: false },
-      { type: 5, name: "remove_supervisor", description: "Remove the supervisor", required: false },
-      { type: 3, name: "notes", description: "New notes (type none to clear them)", required: false, max_length: 900 }] },
+  { name: "event", description: "Log an event for approval", dm_permission: false, options: [
     { type: 1, name: "log", description: "Log an event for approval", options: [
         { type: 3, name: "type", description: "What kind of event it was (start typing)", required: true, autocomplete: true, max_length: 40 },
-        { type: 3, name: "other", description: "Only for Other: what the event was (up to 60 characters)", required: false, max_length: 60 }] },
-    { type: 1, name: "list", description: "Upcoming events, in your own time", options: [
-      { type: 5, name: "share", description: "Post it in the channel for everyone (default: only you see it)", required: false }] }] },
+        { type: 3, name: "other", description: "Only for Other: what the event was (up to 60 characters)", required: false, max_length: 60 }] }] },   // [DMO change] schedule, cancel, edit and list went with event bookings
   { name: "profile", description: "Someone's public profile", dm_permission: false, options: [
     { type: 3, name: "name", description: "Start typing a Discord or Roblox name (default: you)", required: false, autocomplete: true, max_length: 60 },
     { type: 6, name: "member", description: "Or pick a server member", required: false },
